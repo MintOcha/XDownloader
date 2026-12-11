@@ -4,15 +4,19 @@ async function encodeWebpAnimation(video) {
     const interval = 1000 / 15
     const rate = 3
     const listeners = new AbortController()
+    const { signal } = listeners
+    const deadline = setTimeout(() => listeners.abort(new Error('WebP conversion timed out')), 30000)
     try {
         const failed = new Promise((_, reject) => {
-            video.addEventListener('error', () => reject(new Error('Could not decode animation')), { signal: listeners.signal })
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+            video.addEventListener('error', () => listeners.abort(new Error('Could not decode animation')), { signal })
         })
         const capture = async () => {
             if (video.error) throw new Error('Could not decode animation')
             if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
                 video.preload = 'auto'
-                await new Promise(resolve => video.addEventListener('loadeddata', resolve, { once: true, signal: listeners.signal }))
+                await new Promise(resolve => video.addEventListener('loadeddata', resolve, { once: true, signal }))
+                signal.throwIfAborted()
             }
             canvas.width = video.videoWidth
             canvas.height = video.videoHeight
@@ -23,12 +27,15 @@ async function encodeWebpAnimation(video) {
             let size = 0
             while (true) {
                 const image = await frame
-                if (listeners.signal.aborted) throw new Error('Animation capture stopped')
+                signal.throwIfAborted()
                 const wait = (start + interval - video.currentTime * 1000) / rate
                 if (!video.ended && wait > 0) await new Promise(resolve => setTimeout(resolve, wait))
-                if (listeners.signal.aborted) throw new Error('Animation capture stopped')
+                signal.throwIfAborted()
                 const end = video.ended ? Math.round(video.duration * 1000) : Math.round(video.currentTime * 1000)
-                if (end <= start && !video.ended) continue
+                if (end <= start && !video.ended) {
+                    await new Promise(resolve => setTimeout(resolve, interval / rate))
+                    continue
+                }
                 const header = webpHeader(24, 'ANMF', 16 + image.size)
                 setWebpUint24(header, 14, canvas.width - 1)
                 setWebpUint24(header, 17, canvas.height - 1)
@@ -55,6 +62,7 @@ async function encodeWebpAnimation(video) {
         }
         return await Promise.race([capture(), failed])
     } finally {
+        clearTimeout(deadline)
         listeners.abort()
     }
 }

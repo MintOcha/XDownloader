@@ -4,9 +4,12 @@
         shortSilentVideosAsWebp: true,
         shortWebpMaxSeconds: 5,
         spcificPathName: false, readableName: true, hideViewCount: false,
+        debugLogs: false,
     }
     const mediaHost = { photo: 'pbs.twimg.com', video: 'video.twimg.com', animated_gif: 'video.twimg.com' }
     const idPattern = /^\d+$/
+    let debug = false
+    const log = (...args) => { if (debug) console.log('[XDownloader]', ...args) }
     const cdn = (value, host) => {
         if (typeof value !== 'string') return null
         const url = URL.parse(value)
@@ -23,6 +26,7 @@
         const settings = await browser.storage.sync.get(defaults)
         for (const [name, value] of Object.entries(settings)) {
             const input = form.elements[name]
+            if (!input) continue
             if (input.type === 'checkbox') input.checked = value
             else {
                 input.value = value
@@ -53,11 +57,14 @@
     }
 
     function startTimeline() {
-        const posts = new Map()
+        const cachedPosts = new Map()
+        const activePosts = new Map()
+        const maxCachedPosts = 2000
+        const posts = { get: id => activePosts.get(id) ?? cachedPosts.get(id) }
         const status = /\/status\/(\d+)(?:\/|$)/
         const photo = /^\/(\w+)\/status\/(\d+)\/photo\/([1-9]\d*)\/?$/
         const profileGallery = /^\/\w+\/(?:media|photos)\/?$/
-        const article = 'article[data-testid="tweet"]'
+        const article = '[data-testid="tweet"], article'
         const viewer = '[role="dialog"], [aria-modal="true"], [aria-label="Media Viewer"]'
         const tile = '[role="listitem"]'
         const identifiedTile = `${tile}[id*="-profile-photo-grid-"]`
@@ -65,19 +72,48 @@
         const photoLink = 'a[href*="/status/"][href*="/photo/"]'
         const photoImage = 'img[src*="pbs.twimg.com/media/"]'
         const media = `${photoImage}, video, [data-testid="videoPlayer"]`
-        const shareIcon = '[data-testid="share"] svg, svg:has(path[d^="M12 2.59l5.7 5.7"])'
-        const viewerToolbar = `[role="group"]:has([data-testid="reply"]):not(${article} *, :is(${viewer}) *)`
+        const shareIcon = '[data-testid="share"] svg, [data-engagement-action="share"] svg, svg:has(path[d^="M12 2.59l5.7 5.7"]), svg:has(use[href^="#icon-share"])'
+        const viewerToolbar = `[role="group"]:has([data-testid="reply"], [data-engagement-action="reply"]):not(${article} *, :is(${viewer}) *)`
         const surface = `${article}, ${viewer}, ${viewerToolbar}`
         const downloadPath = 'M12 16l-5.7-5.7 1.41-1.42L11 12.18V2.59h2v9.59l3.3-3.3 1.41 1.42L12 16zM21 15l-.02 3.51c0 1.38-1.12 2.49-2.5 2.49H5.5C4.11 21 3 19.88 3 18.5V15h2v3.5c0 .28.22.5.5.5h12.98c.28 0 .5-.22.5-.5L19 15h2z'
         let picker
+        let path = location.pathname
         const itemState = (post, id, otherwise = '') =>
             post?.pending.has(id) ? 'pending' : post?.saved.has(id) ? 'complete' : otherwise
         const postState = (post, otherwise = '') => post?.saved.size ? 'complete' : post?.pending.size ? 'pending' : otherwise
+
+        const hideViews = enabled => document.documentElement?.classList.toggle('xd-hide-views', enabled === true)
+        const setDebug = enabled => {
+            debug = enabled === true
+            window.postMessage({ type: 'xdownloader:debug', enabled: debug }, location.origin)
+            log('debug logging enabled on', location.href)
+        }
+        browser.storage.sync.get({ hideViewCount: defaults.hideViewCount, debugLogs: defaults.debugLogs }).then(settings => {
+            hideViews(settings.hideViewCount)
+            setDebug(settings.debugLogs)
+        })
+        browser.storage.onChanged.addListener((changes, area) => {
+            if (area !== 'sync') return
+            if (changes.hideViewCount) hideViews(changes.hideViewCount.newValue)
+            if (changes.debugLogs) setDebug(changes.debugLogs.newValue)
+        })
+
+        function getPost(id) {
+            return posts.get(id) ?? { id, items: new Map(), related: new Set(), pending: new Set(), saved: new Set() }
+        }
+
+        function remember(post) {
+            if (post.pending.size || post.saved.size) activePosts.set(post.id, post)
+            cachedPosts.delete(post.id)
+            cachedPosts.set(post.id, post)
+            if (cachedPosts.size > maxCachedPosts) cachedPosts.delete(cachedPosts.keys().next().value)
+        }
 
         window.addEventListener('message', event => {
             if (event.source !== window || event.origin !== location.origin) return
             if (event.data?.type === 'xdownloader:navigation') return navigated()
             if (event.data?.type !== 'xdownloader:media' || !Array.isArray(event.data.posts)) return
+            log('captured media:', event.data.posts.map(p => `${p.id}(${p.media?.length ?? 0})`).join(' '))
             for (const record of event.data.posts) {
                 if (typeof record?.id !== 'string' || !idPattern.test(record.id) || !Array.isArray(record.media)) continue
                 const post = getPost(record.id)
@@ -88,56 +124,58 @@
                     const entry = normalize(item, record.id, record.owner, position + 1, record.media.length)
                     if (entry) post.items.set(entry.id, entry)
                 }
+                remember(post)
             }
         })
-
-        const hideViews = enabled => document.documentElement?.classList.toggle('xd-hide-views', enabled === true)
-        browser.storage.sync.get({ hideViewCount: defaults.hideViewCount }).then(settings => hideViews(settings.hideViewCount))
-        browser.storage.onChanged.addListener((changes, area) => {
-            if (area === 'sync' && changes.hideViewCount) {
-                hideViews(changes.hideViewCount.newValue)
-            }
-        })
-
-        function getPost(id) {
-            if (!posts.has(id)) posts.set(id, { id, items: new Map(), related: new Set(), pending: new Set(), saved: new Set() })
-            return posts.get(id)
-        }
 
         function postOn(element) {
             if (!element.matches(article)) return location.pathname.match(status)?.[1]
-            for (const link of element.querySelectorAll('a[href*="/status/"]')) {
-                if (link.closest(article) !== element || !link.querySelector('time')) continue
-                const match = link.pathname.match(status)
-                if (match) return match[1]
+            const links = [...element.querySelectorAll('a[href*="/status/"]')]
+                .filter(link => link.origin === location.origin)
+            const pools = [
+                links.filter(link => link.closest(article) === element),
+                // Split nesting: the tweet surface element sits inside the matched element.
+                links.filter(link => { const owner = link.closest(article); return owner && element.contains(owner) }),
+            ]
+            for (const pool of pools) {
+                const timed = pool.filter(link => link.querySelector('time') || link.closest('time'))
+                const exact = pool.filter(link => /^\/[^/]+\/status\/\d+\/?$/.test(link.pathname))
+                for (const link of [...timed, ...exact, ...pool]) {
+                    const match = link.pathname.match(status)
+                    if (match) return match[1]
+                }
             }
             return null
         }
 
         const dirty = new Set()
         let frame = 0
-        let path = location.pathname
+        let pendingRescan = false
+        function tryInstall(element) {
+            try { install(element) } catch (error) { log('install failed:', error) }
+        }
         function schedule() {
-            if (!frame && dirty.size) frame = requestAnimationFrame(() => {
+            if (!frame && (dirty.size || pendingRescan)) frame = requestAnimationFrame(() => {
                 frame = 0
-                for (const element of dirty) if (element.isConnected) install(element)
+                if (pendingRescan) {
+                    pendingRescan = false
+                    document.querySelectorAll(`${surface}, ${tilesOnPage()}, ${tile}:has(> .xd-photo-download)`).forEach(tryInstall)
+                } else {
+                    for (const element of dirty) if (element.isConnected) tryInstall(element)
+                }
                 dirty.clear()
             })
         }
-
-        function rescan() {
-            for (const element of document.querySelectorAll(`${surface}, ${tilesOnPage()}, ${tile}:has(> .xd-photo-download)`)) dirty.add(element)
-            schedule()
-        }
-
         function navigated() {
             const next = location.pathname
             if (next === path) return
-            const changedMediaView = [path, next].some(path => photo.test(path) || profileGallery.test(path))
+            const changedMediaView = [path, next].some(value => photo.test(value) || profileGallery.test(value))
             path = next
-            if (changedMediaView) rescan()
+            if (changedMediaView) {
+                pendingRescan = true
+                schedule()
+            }
         }
-
         function add(node, tiles) {
             if (node.nodeType !== Node.ELEMENT_NODE || node.closest('.xd-download, .xd-picker')) return
             const parent = node.closest(surface)
@@ -149,8 +187,10 @@
             for (const element of node.querySelectorAll(`${surface}, ${tiles}`)) dirty.add(element)
         }
         function start() {
-            rescan()
-            addEventListener('popstate', navigated)
+            const found = document.querySelectorAll(`${surface}, ${tilesOnPage()}`)
+            log(`observer started on ${location.pathname} (${found.length} elements)`)
+            found.forEach(tryInstall)
+            window.addEventListener('popstate', navigated)
             new MutationObserver(records => {
                 const tiles = tilesOnPage()
                 for (const record of records) {
@@ -158,6 +198,15 @@
                         if (record.attributeName !== 'href' || record.target.closest(tiles)) add(record.target, tiles)
                     } else {
                         for (const node of record.addedNodes) add(node, tiles)
+                        for (const node of record.removedNodes) {
+                            if (node.nodeType === Node.ELEMENT_NODE
+                                && (node.classList?.contains('xd-download') || node.querySelector?.('.xd-download'))) {
+                                const parent = record.target.closest(surface)
+                                if (parent) dirty.add(parent)
+                                const photoTile = record.target.closest(tiles)
+                                if (photoTile) dirty.add(photoTile)
+                            }
+                        }
                         const changedTile = record.removedNodes.length && record.target.closest(tiles)
                         if (changedTile) dirty.add(changedTile)
                     }
@@ -176,29 +225,45 @@
         function install(element) {
             if (!element.matches(surface)) return installTile(element)
             const id = postOn(element)
-            const toolbar = element.matches(viewerToolbar)
+            const isViewer = !element.matches(article)
+            const isToolbar = element.matches(viewerToolbar)
             const viewed = viewedPhoto(id)
             if (!viewed) element.querySelector(':scope > .xd-viewer-download')?.remove()
-            if (toolbar && !viewed) return element.querySelector(':scope > .xd-download')?.remove()
+            if (isToolbar && !viewed) return element.querySelector(':scope > .xd-download')?.remove()
             if (!id) return
             const owns = node => node.closest(surface) === element
-            const share = [...element.querySelectorAll(shareIcon)].find(owns)
-            if (toolbar && !share) return
-            const group = toolbar ? element : share?.closest('[role="group"]')
-                ?? [...element.querySelectorAll('[role="group"]')].findLast(owns)
-            if (!group && (!viewed || element.matches(article) || element.querySelector(viewer))) return
-            let button = group?.querySelector(':scope > .xd-download') ?? element.querySelector(':scope > .xd-viewer-download')
+            let share = [...element.querySelectorAll(shareIcon)].find(owns)
+            if (!share) {
+                const fallbackButton = [...element.querySelectorAll(
+                    '[data-engagement-action="share"], [data-testid="share"], button[aria-label="Share" i]')].find(owns)
+                share = fallbackButton?.querySelector('svg') ?? fallbackButton
+            }
+            if (isToolbar && !share) return
+            const shareButton = share?.closest('button')
+            const actionRow = () => {
+                for (let node = shareButton?.parentElement; node && node !== element; node = node.parentElement) {
+                    const actions = [...node.children].filter(child =>
+                        child.matches('button, a') || child.querySelector('button, a[href]'))
+                    if (actions.length >= 3) return node
+                }
+            }
+            const group = isToolbar ? element : share?.closest('[role="group"]')
+                ?? [...element.querySelectorAll('[role="group"]')].findLast(owns) ?? actionRow()
+            if (!group && !(isViewer && viewed && !element.querySelector(viewer))) return
+            let button = [...element.querySelectorAll('.xd-download')].find(owns)
+                ?? element.querySelector(':scope > .xd-viewer-download')
             if (!button) {
-                if (!(!element.matches(article) && viewed && share) && !element.querySelector(media)) return
+                if (!(isViewer && viewed && share) && !element.querySelector(media)) return
+                log(`adding button post=${id} share=${share ? 'found' : 'missing'} in=${group ? `${group.tagName}[role=${group.getAttribute('role')}]` : 'viewer-overlay'}`)
                 button = downloadButton(element, share)
-                const shareButton = group && share?.closest('button')
                 if (shareButton) {
                     button.classList.add('xd-toolbar-action')
                     button.style.minInlineSize = `${shareButton.offsetWidth}px`
                     button.style.minBlockSize = `${shareButton.offsetHeight}px`
                 }
                 if (!group) button.classList.add('xd-viewer-download')
-                ;(group ?? element).append(button)
+                if (shareButton) shareButton.after(button)
+                else (group ?? element).append(button)
             }
             const item = viewed && photoAt(posts.get(id), Number(viewed[3]))
             if (!viewed || item || button.dataset.post !== id || button.dataset.position !== viewed[3]) {
@@ -213,7 +278,7 @@
             const match = isTile ? selected?.match : viewedPhoto(id)
             if (!match) {
                 if (element.matches(viewerToolbar)) return
-                if (id) choose(button, id, event.pointerType === 'mouse')
+                if (id) choose(button, id, element, event.pointerType === 'mouse')
                 else if (isTile) paint(button, 'unavailable', 'Download photo')
                 return
             }
@@ -229,25 +294,50 @@
             const button = document.createElement('button')
             button.type = 'button'
             button.className = 'xd-download'
-            const svg = share?.cloneNode(false) ?? document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+            const cloned = share?.namespaceURI === 'http://www.w3.org/2000/svg'
+            const svg = cloned ? share.cloneNode(false)
+                : document.createElementNS('http://www.w3.org/2000/svg', 'svg')
             svg.setAttribute('viewBox', '0 0 24 24')
             svg.setAttribute('aria-hidden', 'true')
             if (share) {
                 const style = getComputedStyle(share)
                 button.style.setProperty('--xd-icon-color', style.color)
                 svg.style.fontSize = style.fontSize
+                if (cloned) {
+                    const rect = share.getBoundingClientRect()
+                    if (rect.width && rect.height) {
+                        svg.style.width = `${rect.width}px`
+                        svg.style.height = `${rect.height}px`
+                    }
+                } else svg.classList.add('xd-fallback-icon')
             } else svg.classList.add('xd-fallback-icon')
             const path = document.createElementNS(svg.namespaceURI, 'path')
             path.setAttribute('d', downloadPath)
             path.setAttribute('fill', 'currentColor')
             svg.append(path)
-            button.append(svg)
+            const pill = share?.closest('button')?.querySelector(':scope > span')
+            if (pill?.contains(share)) {
+                const wrap = pill.cloneNode(false)
+                wrap.append(svg)
+                button.append(wrap)
+            } else button.append(svg)
             button.addEventListener('click', event => {
                 event.stopPropagation()
                 event.preventDefault()
                 activate(button, element, event)
             })
             return button
+        }
+
+        function domPhotos(element) {
+            const items = new Map()
+            for (const link of element.querySelectorAll(photoLink)) {
+                const match = link.pathname.match(photo)
+                const image = link.querySelector(photoImage)
+                const item = match && image && photoFrom(match, image)
+                if (item) items.set(item.id, item)
+            }
+            return [...items.values()]
         }
 
         function photoAt(post, position) {
@@ -328,12 +418,23 @@
             if (picker?.post === post) updateRow(picker.rows.get(id), photoState)
         }
 
-        function choose(button, id, dismissOnLeave) {
+        function choose(button, id, element, dismissOnLeave) {
             const post = getPost(id)
             const items = new Map(post.items)
             for (const relatedId of post.related) {
                 for (const [key, item] of posts.get(relatedId)?.items ?? []) if (!items.has(key)) items.set(key, item)
             }
+            if (!items.size) {
+                for (const item of domPhotos(element)) {
+                    post.items.set(item.id, item)
+                    items.set(item.id, item)
+                }
+                if (items.size) {
+                    remember(post)
+                    log(`using DOM photo fallback (${items.size}) for post=${id}`)
+                }
+            }
+            log(`choose post=${id} items=${items.size}`)
             if (!items.size) paint(button, 'unavailable')
             else if (items.size === 1) save(post, items.values().next().value)
             else openPicker(button, post, [...items.values()], dismissOnLeave)
@@ -437,15 +538,18 @@
         async function save(post, item) {
             if (post.pending.has(item.id)) return
             post.pending.add(item.id)
+            remember(post)
             render(post, item.id)
             let saved = false
             try {
                 saved = await browser.runtime.sendMessage({ type: 'save-media', item }) === true
+                log(`save post=${post.id} kind=${item.kind} result=${saved}`)
                 if (saved) post.saved.add(item.id)
             } catch (error) {
                 console.warn('XDownloader:', error.message)
             } finally {
                 post.pending.delete(item.id)
+                if (!post.pending.size && !post.saved.size) activePosts.delete(post.id)
                 render(post, item.id, !saved)
             }
         }
@@ -500,9 +604,23 @@
     }
 
     function startDownloads() {
+        browser.storage.sync.get({ debugLogs: defaults.debugLogs }).then(settings => {
+            debug = settings.debugLogs === true
+            log('background download handler ready')
+        })
+        browser.storage.onChanged.addListener((changes, area) => {
+            if (area === 'sync' && changes.debugLogs) {
+                debug = changes.debugLogs.newValue === true
+                log('debug logging enabled in background')
+            }
+        })
         browser.runtime.onMessage.addListener((message, sender) => {
             if (message?.type !== 'save-media' || sender.tab?.id === undefined) return
-            return download(message.item)
+            log('save-media received:', message.item?.kind, message.item?.name)
+            return download(message.item).then(saved => {
+                log('download result:', saved)
+                return saved
+            })
         })
     }
 

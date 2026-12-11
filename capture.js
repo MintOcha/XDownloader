@@ -1,6 +1,19 @@
 (() => {
+    let debug = false
+    let emptyResponses = 0
+    const log = (...args) => { if (debug) console.log('[XDownloader:capture]', ...args) }
     const fetch = window.fetch
     const { open, send } = XMLHttpRequest.prototype
+
+    window.addEventListener('message', event => {
+        if (event.source !== window || event.origin !== location.origin) return
+        if (event.data?.type === 'xdownloader:debug') {
+            debug = event.data.enabled === true
+            emptyResponses = 0
+            log('debug logging enabled on', location.href)
+        }
+    })
+
     for (const method of ['pushState', 'replaceState']) {
         const navigate = history[method]
         history[method] = function (...args) {
@@ -10,9 +23,46 @@
             return result
         }
     }
+
     const graphql = input => {
         const url = URL.parse(typeof input === 'string' ? input : input?.url ?? input?.href ?? '', location.href)
-        return url?.origin === location.origin && url.pathname.startsWith('/i/api/graphql/')
+        if (!url) return false
+        const host = url.hostname
+        return (host === location.hostname || host.endsWith('.x.com') || host.endsWith('.twitter.com'))
+            && url.pathname.includes('/graphql/')
+    }
+
+    function tweetId(node) {
+        if (typeof node.rest_id === 'string' && /^\d+$/.test(node.rest_id)) return node.rest_id
+        if (typeof node.legacy?.id_str === 'string') return node.legacy.id_str
+        if (typeof node.id === 'string') {
+            try {
+                const match = atob(node.id).match(/(\d+)$/)
+                if (match) return match[1]
+            } catch {}
+        }
+        return null
+    }
+
+    function variantsOf(item) {
+        const variants = []
+        const seen = new Set()
+        const stack = [item]
+        while (stack.length) {
+            const node = stack.pop()
+            if (!node || typeof node !== 'object') continue
+            if (typeof node.url === 'string' && ('bitrate' in node || String(node.content_type || '').includes('video'))) {
+                if (!seen.has(node.url)) {
+                    seen.add(node.url)
+                    variants.push({ url: node.url, bitrate: node.bitrate })
+                }
+                continue
+            }
+            for (const child of Object.values(node)) {
+                if (child && typeof child === 'object') stack.push(child)
+            }
+        }
+        return variants
     }
 
     function readResponse(response) {
@@ -22,24 +72,27 @@
         const stack = [root]
         while (stack.length) {
             const node = stack.pop()
-            if (node?.legacy?.id_str && (node.__typename === 'Tweet' || node.legacy.extended_entities)) {
+            if (!node || typeof node !== 'object') continue
+            const id = (node.__typename === 'Tweet' || node.legacy?.extended_entities) ? tweetId(node) : null
+            if (id) {
                 const unwrap = result => result?.tweet ?? result
                 const quote = unwrap(node.quoted_status_result?.result)
-                const repost = unwrap(node.legacy.retweeted_status_result?.result ?? node.retweeted_status_result?.result)
-                const media = node.legacy.extended_entities?.media ?? node.legacy.entities?.media ?? []
+                const repost = unwrap(node.legacy?.retweeted_status_result?.result ?? node.retweeted_status_result?.result)
+                const rawMedia = node.media_entities2 ?? node.legacy?.extended_entities?.media ?? node.legacy?.entities?.media ?? []
+                const media = (Array.isArray(rawMedia) ? rawMedia : Object.values(rawMedia))
+                    .filter(item => item?.media_url_https && item?.type)
                 const author = node.core?.user_results?.result
-                const related = [quote?.legacy?.id_str, repost?.legacy?.id_str].filter(Boolean)
+                const related = [quote && tweetId(quote), repost && tweetId(repost), node.legacy?.quoted_status_id_str].filter(Boolean)
                 if (media.length || related.length) {
                     posts.push({
-                        id: node.legacy.id_str,
+                        id,
                         owner: author?.core?.screen_name ?? author?.legacy?.screen_name,
                         related,
                         media: media.map(item => ({
                             id: item.id_str ?? item.media_key,
                             kind: item.type,
                             preview: item.media_url_https,
-                            variants: item.video_info?.variants?.filter(variant => variant.content_type === 'video/mp4')
-                                .map(({ url, bitrate }) => ({ url, bitrate })),
+                            variants: variantsOf(item),
                         })),
                     })
                 }
@@ -51,12 +104,17 @@
                 if (child && typeof child === 'object') stack.push(child)
             }
         }
-        if (posts.length) window.postMessage({ type: 'xdownloader:media', posts }, location.origin)
+        if (posts.length) {
+            log('captured posts:', posts.map(p => `${p.id}(${p.media.length})`).join(' '))
+            window.postMessage({ type: 'xdownloader:media', posts }, location.origin)
+        } else if (debug && ++emptyResponses <= 10) {
+            log('graphql response with 0 posts')
+        }
     }
 
     function capture(text) {
         try { if (text.trim()) readResponse(JSON.parse(text)) }
-        catch (error) { console.debug('XDownloader: could not read media metadata', error.name) }
+        catch (error) { log('could not read media metadata:', error.name) }
     }
 
     window.fetch = async function (input, ...args) {
@@ -77,7 +135,7 @@
             if (this.status < 200 || this.status >= 300) return
             if (this.responseType === 'json') {
                 try { readResponse(this.response) }
-                catch (error) { console.debug('XDownloader: could not read media metadata', error.name) }
+                catch (error) { log('could not read media metadata:', error.name) }
             } else if (!this.responseType || this.responseType === 'text') capture(this.responseText)
         }, { once: true })
         return send.apply(this, args)
