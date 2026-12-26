@@ -1,0 +1,242 @@
+name: Android Fenix Extension Test
+
+on:
+  push:
+    branches: [android-fenix-debug]
+  workflow_dispatch:
+
+jobs:
+  fenix-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install web-ext and download Fenix x86_64 APK
+        run: |
+          npm install -g web-ext
+          VER=$(curl -s "https://archive.mozilla.org/pub/fenix/releases/" \
+            | grep -oE '/pub/fenix/releases/[0-9]+\.[0-9]+(\.[0-9]+)?/' \
+            | sort -V | tail -n 1)
+          APK=$(curl -s "https://archive.mozilla.org${VER}android/" \
+            | grep -oE 'href="[^"]*x86_64[^"]*"' | head -n 1 | cut -d'"' -f2)
+          APK_FILE=$(curl -s "https://archive.mozilla.org${APK}" \
+            | grep -oE 'href="[^"]*\.apk"' | head -n 1 | cut -d'"' -f2)
+          echo "Downloading https://archive.mozilla.org${APK_FILE}"
+          curl -fSL "https://archive.mozilla.org${APK_FILE}" -o /tmp/fenix.apk
+          ls -lh /tmp/fenix.apk
+
+      - name: Run XDownloader on real Firefox for Android (Fenix)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            set -u
+            mkdir -p /tmp/artifacts /tmp/ext
+
+            echo "=== Installing Fenix ==="
+            adb install -r /tmp/fenix.apk
+            adb shell pm grant org.mozilla.firefox android.permission.POST_NOTIFICATIONS || true
+
+            echo "=== Preparing test extension copy (debugLogs enabled) ==="
+            cp manifest.json capture.js downloader.js downloader.css webp.js options.html icon_*.png /tmp/ext/
+            sed -i 's/debugLogs: false/debugLogs: true/' /tmp/ext/downloader.js
+
+            echo "=== Starting local HTTP/CONNECT proxy for http://x.com ==="
+            cat <<'PY' > /tmp/proxy.py
+            import http.server, socket, select, json, threading
+
+            HTML = """<!DOCTYPE html>
+            <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+            <title>X Test</title></head>
+            <body style="font-family:sans-serif;padding:24px;">
+            <article data-testid="tweet" style="border:1px solid #ccc;padding:16px;margin-bottom:20px;">
+              <a href="/testuser/status/1234567890123456789"><time datetime="2026-12-26T00:00:00Z">Now</time></a>
+              <div>
+                <a href="/testuser/status/1234567890123456789/photo/1">
+                  <img src="https://pbs.twimg.com/media/F9s9R5aXoAA5K9V?format=jpg&name=small" width="200" height="200">
+                </a>
+              </div>
+              <div role="group" style="display:flex;gap:16px;margin-top:12px;">
+                <button type="button" aria-label="Reply">Reply</button>
+                <button type="button" aria-label="Repost">Repost</button>
+                <button type="button" aria-label="Like">Like</button>
+                <button type="button" data-testid="share" aria-label="Share" style="width:44px;height:44px;">Share</button>
+              </div>
+            </article>
+            <script>
+              setTimeout(() => {
+                fetch('/i/api/graphql/test123/HomeTimeline').then(r => r.text()).catch(() => {});
+              }, 1000);
+            </script>
+            </body></html>"""
+
+            GQL = json.dumps({
+              "data": {
+                "home": {
+                  "tweet_results": {
+                    "result": {
+                      "__typename": "Tweet",
+                      "rest_id": "1234567890123456789",
+                      "core": {"user_results": {"result": {"legacy": {"screen_name": "testuser"}}}},
+                      "legacy": {
+                        "id_str": "1234567890123456789",
+                        "extended_entities": {
+                          "media": [{
+                            "id_str": "9999999999",
+                            "type": "photo",
+                            "media_url_https": "https://pbs.twimg.com/media/F9s9R5aXoAA5K9V.jpg"
+                          }]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            })
+
+            class Proxy(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    print("[PROXY]", fmt % args, flush=True)
+                def do_GET(self):
+                    if "/i/api/graphql/" in self.path:
+                        body = GQL.encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    body = HTML.encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                def do_CONNECT(self):
+                    host, _, port = self.path.partition(":")
+                    port = int(port or 443)
+                    try:
+                        upstream = socket.create_connection((host, port), timeout=15)
+                    except Exception as e:
+                        self.send_error(502, str(e))
+                        return
+                    self.send_response(200, "Connection Established")
+                    self.end_headers()
+                    conns = [self.connection, upstream]
+                    try:
+                        while True:
+                            r, _, _ = select.select(conns, [], [], 30)
+                            if not r:
+                                break
+                            for s in r:
+                                data = s.recv(65536)
+                                if not data:
+                                    return
+                                (upstream if s is self.connection else self.connection).sendall(data)
+                    finally:
+                        upstream.close()
+
+            class ThreadedServer(http.server.ThreadingHTTPServer):
+                allow_reuse_address = True
+
+            ThreadedServer(("127.0.0.1", 8080), Proxy).serve_forever()
+            PY
+            python3 /tmp/proxy.py > /tmp/artifacts/proxy.log 2>&1 &
+            PROXY_PID=$!
+
+            adb reverse tcp:8080 tcp:8080
+            adb shell settings put global http_proxy 127.0.0.1:8080
+            adb logcat -c
+
+            echo "=== Launching Fenix with web-ext ==="
+            web-ext run \
+              --target=firefox-android \
+              --android-device=emulator-5554 \
+              --firefox-apk=org.mozilla.firefox \
+              --source-dir=/tmp/ext \
+              --start-url=http://x.com/home \
+              --verbose > /tmp/artifacts/web-ext.log 2>&1 &
+            WEBEXT_PID=$!
+
+            sleep 25
+            echo "=== Step 1: Capture initial screen & UI dump ==="
+            adb exec-out screencap -p > /tmp/artifacts/screen1-loaded.png || true
+            adb shell uiautomator dump /sdcard/ui1.xml || true
+            adb pull /sdcard/ui1.xml /tmp/artifacts/ui1.xml || true
+
+            # Dismiss onboarding if present and reload http://x.com/home
+            if grep -qiE 'Not now|Skip|Continue' /tmp/artifacts/ui1.xml 2>/dev/null; then
+              echo "=== Onboarding/prompt detected, launching VIEW intent directly ==="
+              adb shell am start -a android.intent.action.VIEW -d "http://x.com/home" org.mozilla.firefox || true
+              sleep 12
+              adb exec-out screencap -p > /tmp/artifacts/screen1b-after-intent.png || true
+              adb shell uiautomator dump /sdcard/ui1.xml || true
+              adb pull /sdcard/ui1.xml /tmp/artifacts/ui1.xml || true
+            fi
+
+            echo "=== Searching for Download media button in UI tree ==="
+            COORDS=$(python3 - <<'PY'
+            import re, xml.etree.ElementTree as ET
+            try:
+                tree = ET.parse('/tmp/artifacts/ui1.xml')
+            except Exception as e:
+                print("NO_XML", e)
+                raise SystemExit(0)
+            for node in tree.iter('node'):
+                desc = node.attrib.get('content-desc', '')
+                text = node.attrib.get('text', '')
+                if 'Download' in desc or 'Download' in text:
+                    bounds = node.attrib.get('bounds', '')
+                    m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', bounds)
+                    if m:
+                        x = (int(m.group(1)) + int(m.group(3))) // 2
+                        y = (int(m.group(2)) + int(m.group(4))) // 2
+                        print(f"{x} {y} {desc!r} {text!r}")
+                        raise SystemExit(0)
+            print("NOT_FOUND")
+            PY
+            )
+            echo "Button lookup result: $COORDS"
+
+            if echo "$COORDS" | grep -qE '^[0-9]+ [0-9]+'; then
+              X=$(echo "$COORDS" | awk '{print $1}')
+              Y=$(echo "$COORDS" | awk '{print $2}')
+              echo "=== Tapping Download button at ($X, $Y) ==="
+              adb shell input tap "$X" "$Y"
+              sleep 12
+              adb exec-out screencap -p > /tmp/artifacts/screen2-after-tap.png || true
+              adb shell uiautomator dump /sdcard/ui2.xml || true
+              adb pull /sdcard/ui2.xml /tmp/artifacts/ui2.xml || true
+            fi
+
+            echo "=== /sdcard/Download contents ==="
+            adb shell ls -la /sdcard/Download || true
+
+            echo "=== Dumping logcat ==="
+            adb logcat -d > /tmp/artifacts/logcat-full.log || true
+
+            echo "=== Filtered GeckoConsole / XDownloader / WebExtensions logs ==="
+            grep -iE 'XDownloader|GeckoConsole|WebExtensions|xdownloader@mint|DownloadManager|Fenix' /tmp/artifacts/logcat-full.log | tail -n 200 || true
+
+            echo "=== web-ext log ==="
+            tail -n 80 /tmp/artifacts/web-ext.log || true
+
+            echo "=== proxy log ==="
+            cat /tmp/artifacts/proxy.log || true
+
+            kill $WEBEXT_PID $PROXY_PID 2>/dev/null || true
+
+      - name: Upload debug artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fenix-android-debug
+          path: /tmp/artifacts/

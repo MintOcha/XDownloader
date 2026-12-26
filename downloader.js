@@ -57,6 +57,14 @@
     }
 
     function startTimeline() {
+        let platform
+        const getPlatform = () => (platform ??= browser.runtime.sendMessage({ type: 'get-platform' }).then(info => {
+            if (!info?.os) platform = undefined
+            return info
+        }, error => {
+            platform = undefined
+            throw error
+        }))
         const cachedPosts = new Map()
         const activePosts = new Map()
         const maxCachedPosts = 2000
@@ -69,6 +77,16 @@
         const tile = '[role="listitem"]'
         const identifiedTile = `${tile}[id*="-profile-photo-grid-"]`
         const tilesOnPage = () => profileGallery.test(location.pathname) ? tile : identifiedTile
+        let activeTiles = tilesOnPage()
+        let surfaceAndTiles = `${surface}, ${activeTiles}`
+        const findOwned = (root, selector, owns) => {
+            for (const node of root.querySelectorAll(selector)) if (owns(node)) return node
+        }
+        const findLastOwned = (root, selector, owns) => {
+            let match
+            for (const node of root.querySelectorAll(selector)) if (owns(node)) match = node
+            return match
+        }
         const photoLink = 'a[href*="/status/"][href*="/photo/"]'
         const photoImage = 'img[src*="pbs.twimg.com/media/"]'
         const media = `${photoImage}, video, [data-testid="videoPlayer"]`
@@ -78,9 +96,10 @@
         const downloadPath = 'M12 16l-5.7-5.7 1.41-1.42L11 12.18V2.59h2v9.59l3.3-3.3 1.41 1.42L12 16zM21 15l-.02 3.51c0 1.38-1.12 2.49-2.5 2.49H5.5C4.11 21 3 19.88 3 18.5V15h2v3.5c0 .28.22.5.5.5h12.98c.28 0 .5-.22.5-.5L19 15h2z'
         let picker
         let path = location.pathname
-        const itemState = (post, id, otherwise = '') =>
-            post?.pending.has(id) ? 'pending' : post?.saved.has(id) ? 'complete' : otherwise
-        const postState = (post, otherwise = '') => post?.saved.size ? 'complete' : post?.pending.size ? 'pending' : otherwise
+        const itemState = (post, id) =>
+            post?.pending.has(id) ? 'pending' : post?.saved.has(id) ? 'complete' : post?.failed.has(id) ? 'failed' : ''
+        const postState = post =>
+            post?.saved.size ? 'complete' : post?.pending.size ? 'pending' : post?.failed.size ? 'failed' : ''
 
         const hideViews = enabled => document.documentElement?.classList.toggle('xd-hide-views', enabled === true)
         const setDebug = enabled => {
@@ -99,11 +118,11 @@
         })
 
         function getPost(id) {
-            return posts.get(id) ?? { id, items: new Map(), related: new Set(), pending: new Set(), saved: new Set() }
+            return posts.get(id) ?? { id, items: new Map(), related: new Set(), pending: new Set(), saved: new Set(), failed: new Map() }
         }
 
         function remember(post) {
-            if (post.pending.size || post.saved.size) activePosts.set(post.id, post)
+            if (post.pending.size || post.saved.size || post.failed.size) activePosts.set(post.id, post)
             cachedPosts.delete(post.id)
             cachedPosts.set(post.id, post)
             if (cachedPosts.size > maxCachedPosts) cachedPosts.delete(cachedPosts.keys().next().value)
@@ -159,7 +178,7 @@
                 frame = 0
                 if (pendingRescan) {
                     pendingRescan = false
-                    document.querySelectorAll(`${surface}, ${tilesOnPage()}, ${tile}:has(> .xd-photo-download)`).forEach(tryInstall)
+                    document.querySelectorAll(`${surfaceAndTiles}, ${tile}:has(> .xd-photo-download)`).forEach(tryInstall)
                 } else {
                     for (const element of dirty) if (element.isConnected) tryInstall(element)
                 }
@@ -171,6 +190,8 @@
             if (next === path) return
             const changedMediaView = [path, next].some(value => photo.test(value) || profileGallery.test(value))
             path = next
+            activeTiles = tilesOnPage()
+            surfaceAndTiles = `${surface}, ${activeTiles}`
             if (changedMediaView) {
                 pendingRescan = true
                 schedule()
@@ -181,18 +202,22 @@
             const parent = node.closest(surface)
             if (parent) dirty.add(parent)
             const modal = node.closest(viewer)
-            if (modal) dirty.add(modal)
+            if (modal && modal !== parent) dirty.add(modal)
             const photoTile = node.closest(tiles)
             if (photoTile) dirty.add(photoTile)
-            for (const element of node.querySelectorAll(`${surface}, ${tiles}`)) dirty.add(element)
+            if (node.firstElementChild) {
+                for (const element of node.querySelectorAll(surfaceAndTiles)) dirty.add(element)
+            }
         }
         function start() {
-            const found = document.querySelectorAll(`${surface}, ${tilesOnPage()}`)
+            activeTiles = tilesOnPage()
+            surfaceAndTiles = `${surface}, ${activeTiles}`
+            const found = document.querySelectorAll(surfaceAndTiles)
             log(`observer started on ${location.pathname} (${found.length} elements)`)
             found.forEach(tryInstall)
             window.addEventListener('popstate', navigated)
             new MutationObserver(records => {
-                const tiles = tilesOnPage()
+                const tiles = activeTiles
                 for (const record of records) {
                     if (record.type === 'attributes') {
                         if (record.attributeName !== 'href' || record.target.closest(tiles)) add(record.target, tiles)
@@ -232,27 +257,27 @@
             if (isToolbar && !viewed) return element.querySelector(':scope > .xd-download')?.remove()
             if (!id) return
             const owns = node => node.closest(surface) === element
-            let share = [...element.querySelectorAll(shareIcon)].find(owns)
-            if (!share) {
-                const fallbackButton = [...element.querySelectorAll(
-                    '[data-engagement-action="share"], [data-testid="share"], button[aria-label="Share" i]')].find(owns)
-                share = fallbackButton?.querySelector('svg') ?? fallbackButton
-            }
-            if (isToolbar && !share) return
-            const shareButton = share?.closest('button')
-            const actionRow = () => {
-                for (let node = shareButton?.parentElement; node && node !== element; node = node.parentElement) {
-                    const actions = [...node.children].filter(child =>
-                        child.matches('button, a') || child.querySelector('button, a[href]'))
-                    if (actions.length >= 3) return node
-                }
-            }
-            const group = isToolbar ? element : share?.closest('[role="group"]')
-                ?? [...element.querySelectorAll('[role="group"]')].findLast(owns) ?? actionRow()
-            if (!group && !(isViewer && viewed && !element.querySelector(viewer))) return
-            let button = [...element.querySelectorAll('.xd-download')].find(owns)
+            let button = findOwned(element, '.xd-download', owns)
                 ?? element.querySelector(':scope > .xd-viewer-download')
             if (!button) {
+                let share = findOwned(element, shareIcon, owns)
+                if (!share) {
+                    const fallbackButton = findOwned(element,
+                        '[data-engagement-action="share"], [data-testid="share"], button[aria-label="Share" i]', owns)
+                    share = fallbackButton?.querySelector('svg') ?? fallbackButton
+                }
+                if (isToolbar && !share) return
+                const shareButton = share?.closest('button')
+                const actionRow = () => {
+                    for (let node = shareButton?.parentElement; node && node !== element; node = node.parentElement) {
+                        const actions = [...node.children].filter(child =>
+                            child.matches('button, a') || child.querySelector('button, a[href]'))
+                        if (actions.length >= 3) return node
+                    }
+                }
+                const group = isToolbar ? element : share?.closest('[role="group"]')
+                    ?? findLastOwned(element, '[role="group"]', owns) ?? actionRow()
+                if (!group && !(isViewer && viewed && !element.querySelector(viewer))) return
                 if (!(isViewer && viewed && share) && !element.querySelector(media)) return
                 log(`adding button post=${id} share=${share ? 'found' : 'missing'} in=${group ? `${group.tagName}[role=${group.getAttribute('role')}]` : 'viewer-overlay'}`)
                 button = downloadButton(element, share)
@@ -276,6 +301,7 @@
             const id = isTile ? undefined : postOn(element)
             const selected = isTile ? tilePhoto(element) : null
             const match = isTile ? selected?.match : viewedPhoto(id)
+            log(`click post=${id ?? 'tile'} isTile=${isTile} viewed=${match ? match[2] + ':' + match[3] : 'none'} pointer=${event.pointerType}`)
             if (!match) {
                 if (element.matches(viewerToolbar)) return
                 if (id) choose(button, id, element, event.pointerType === 'mouse')
@@ -285,7 +311,10 @@
             const post = getPost(match[2])
             const item = selected?.item ?? photoAt(post, Number(match[3]))
                 ?? photoFrom(match, visiblePhoto(element.closest(viewer) ?? document))
-            if (!item) return paint(button, 'unavailable', 'Download photo')
+            if (!item) {
+                log(`no photo item found for ${match[2]}:${match[3]}`)
+                return paint(button, 'unavailable', 'Download photo')
+            }
             bind(button, post.id, item.id, match[3])
             save(post, item)
         }
@@ -346,7 +375,7 @@
         }
 
         function tilePhoto(element) {
-            if (!element.matches(tilesOnPage()) || element.closest(surface)) return
+            if (!element.matches(activeTiles) || element.closest(surface)) return
             const link = element.querySelector(photoLink)
             const match = link?.origin === location.origin && link.pathname.match(photo)
             const item = match && photoFrom(match, link.querySelector(photoImage))
@@ -407,15 +436,14 @@
             }
         }
 
-        function render(post, id, failure = false) {
-            const fallback = failure ? 'failed' : ''
-            const photoState = itemState(post, id, fallback)
-            const state = postState(post, fallback)
+        function render(post, id) {
+            const photoState = itemState(post, id)
+            const state = postState(post)
             for (const button of document.querySelectorAll(`.xd-download[data-post="${post.id}"]`)) {
                 if (button.dataset.photo === undefined) paint(button, state)
                 else if (button.dataset.photo === id) paint(button, photoState, 'Download photo')
             }
-            if (picker?.post === post) updateRow(picker.rows.get(id), photoState)
+            if (picker?.post === post) updateRow(picker.rows.get(id), photoState, post.failed.get(id))
         }
 
         function choose(button, id, element, dismissOnLeave) {
@@ -479,7 +507,7 @@
                 option.addEventListener('click', () => save(post, item))
                 const row = { option, label }
                 rows.set(item.id, row)
-                updateRow(row, itemState(post, item.id))
+                updateRow(row, itemState(post, item.id), post.failed.get(item.id))
                 dialog.append(option)
             }
             let grace
@@ -529,28 +557,127 @@
             all.focus({ preventScroll: true })
         }
 
-        function updateRow(row, state) {
+        function updateRow(row, state, reason) {
             if (!row) return
             row.option.disabled = state === 'pending'
-            row.label.textContent = { pending: 'Saving…', failed: 'Not saved · Retry', complete: 'Saved' }[state] ?? ''
+            row.label.textContent = state === 'failed'
+                ? (reason ? `Not saved (${reason}) · Retry` : 'Not saved · Retry')
+                : { pending: 'Saving…', complete: 'Saved' }[state] ?? ''
+        }
+
+        function dismiss(message) {
+            const stack = message.parentElement
+            message.remove()
+            if (stack && !stack.childElementCount) stack.remove()
+        }
+
+        function notice(text) {
+            const message = document.createElement('div')
+            message.className = 'xd-notice'
+            message.setAttribute('role', 'status')
+            message.textContent = text
+            const host = document.fullscreenElement ?? document.body
+            let stack = host.querySelector(':scope > .xd-notices')
+            if (!stack) {
+                stack = document.createElement('div')
+                stack.className = 'xd-notices'
+                stack.popover = 'manual'
+                host.append(stack)
+            }
+            stack.append(message)
+            if (stack.matches(':popover-open')) stack.hidePopover()
+            stack.showPopover()
+            return message
+        }
+
+        function requestFile({ url, filename }, message) {
+            const host = new URL(url).hostname
+            log('requesting', filename, host)
+            message.textContent = `Downloading ${filename}…`
+            return new Promise((resolve, reject) => {
+                const request = new XMLHttpRequest()
+                request.open('GET', url)
+                request.responseType = 'blob'
+                let timer, lastText = ''
+                const watch = () => {
+                    clearTimeout(timer)
+                    timer = setTimeout(() => request.abort(), 30000)
+                }
+                request.onprogress = ({ loaded, total }) => {
+                    watch()
+                    const progress = total ? Math.floor(100 * loaded / total) + '%' : Math.ceil(loaded / 1024) + ' KB'
+                    const text = `${filename} · ${progress}`
+                    if (text !== lastText) message.textContent = lastText = text
+                }
+                request.onloadend = () => clearTimeout(timer)
+                request.onabort = () => reject(new Error('No media data received for 30 seconds'))
+                request.onerror = () => reject(new Error(`Network error reaching ${host}`))
+                request.onload = () => {
+                    const blob = request.response
+                    log('response', filename, request.status, blob?.type, blob?.size)
+                    if (request.status !== 200) return reject(new Error(`Media server returned HTTP ${request.status}`))
+                    if (!blob?.size || blob.type.startsWith('text/')) return reject(new Error('Invalid or empty media response'))
+                    resolve(blob)
+                }
+                request.send()
+                watch()
+            })
+        }
+
+        async function saveOnAndroid(item) {
+            const message = notice('Preparing download…')
+            try {
+                const file = await prepareFile(item)
+                const blob = await requestFile(file, message)
+                const link = document.createElement('a')
+                const url = URL.createObjectURL(blob)
+                link.href = url
+                link.download = file.filename
+                message.textContent = `Saving ${file.filename}…`
+                document.body.append(link)
+                link.click()
+                link.remove()
+                setTimeout(() => dismiss(message), 5000)
+                setTimeout(() => URL.revokeObjectURL(url), 60000)
+                log('requested Firefox download', file.filename)
+            } catch (error) {
+                dismiss(message)
+                throw error
+            }
         }
 
         async function save(post, item) {
-            if (post.pending.has(item.id)) return
+            if (post.pending.has(item.id)) {
+                log(`save skipped (already pending) post=${post.id} item=${item.id}`)
+                return
+            }
+            post.failed.delete(item.id)
             post.pending.add(item.id)
             remember(post)
             render(post, item.id)
-            let saved = false
+            log('save start', post.id, item.kind, item.name)
             try {
-                saved = await browser.runtime.sendMessage({ type: 'save-media', item }) === true
-                log(`save post=${post.id} kind=${item.kind} result=${saved}`)
-                if (saved) post.saved.add(item.id)
+                const { os } = await getPlatform()
+                log('platform', os)
+                if (os === 'android') {
+                    await saveOnAndroid(item)
+                } else {
+                    const result = await browser.runtime.sendMessage({ type: 'save-media', item })
+                    if (!result?.saved) throw new Error(result?.error || 'No download confirmation from Firefox')
+                    post.saved.add(item.id)
+                }
             } catch (error) {
-                console.warn('XDownloader:', error.message)
+                const reason = error?.message || String(error)
+                post.failed.set(item.id, reason)
+                const message = notice(`${item.name} · ${reason}`)
+                setTimeout(() => dismiss(message), 15000)
+                log('save failed', item.name, reason)
+                console.warn('XDownloader:', reason)
             } finally {
                 post.pending.delete(item.id)
-                if (!post.pending.size && !post.saved.size) activePosts.delete(post.id)
-                render(post, item.id, !saved)
+                if (!post.pending.size && !post.saved.size && !post.failed.size) activePosts.delete(post.id)
+                render(post, item.id)
+                log('save done', item.name, itemState(post, item.id) || 'handed to browser')
             }
         }
     }
@@ -615,37 +742,56 @@
             }
         })
         browser.runtime.onMessage.addListener((message, sender) => {
+            if (message?.type === 'get-platform') return browser.runtime.getPlatformInfo()
             if (message?.type !== 'save-media' || sender.tab?.id === undefined) return
             log('save-media received:', message.item?.kind, message.item?.name)
             return download(message.item).then(saved => {
                 log('download result:', saved)
-                return saved
+                return { saved }
+            }, error => {
+                const msg = error?.message || String(error)
+                log('download error:', msg)
+                return { error: msg }
             })
         })
     }
 
-    async function download(item) {
-        if (!item || !Object.hasOwn(mediaHost, item.kind)) return false
+    async function prepareFile(item) {
+        if (!item || !Object.hasOwn(mediaHost, item.kind)) throw new Error('Unknown media type')
         const settings = await browser.storage.sync.get(defaults)
         const variant = settings.quality === 'smallest' ? item.smallest : settings.quality === 'balanced' ? item.balanced : null
         const url = cdn(variant ?? item.url, mediaHost[item.kind])
-        if (!url) return false
+        if (!url) throw new Error('Invalid media URL')
         const photo = item.kind === 'photo'
-        if (photo ? !url.pathname.startsWith('/media/') : !url.pathname.endsWith('.mp4')) return false
+        if (photo ? !url.pathname.startsWith('/media/') : !url.pathname.endsWith('.mp4')) throw new Error('Invalid media URL')
         const base = url.pathname.split('/').pop().replace(/:[a-z]+$/i, '')
         const dot = base.lastIndexOf('.')
         const fileStem = dot > 0 ? base.slice(0, dot) : base
         const stem = settings.readableName && /^[\w-]+$/.test(item.name) ? item.name : fileStem
         const format = photo ? url.searchParams.get('format') || (dot > 0 ? base.slice(dot + 1) : 'jpg') : 'mp4'
-        if (!/^[\w-]+$/.test(stem) || !/^[a-z\d]+$/i.test(format)) return false
-        const save = (source, ext) => saveFile(source, `${stem}.${ext}`, settings.spcificPathName)
-        if (item.kind === 'animated_gif' && settings.animationFormat === 'webp') return saveWebp(createVideo(url.href), save)
+        if (!/^[\w-]+$/.test(stem) || !/^[a-z\d]+$/i.test(format)) throw new Error('Invalid filename')
+        return { url: url.href, filename: `${stem}.${format}`, stem, settings }
+    }
+
+    async function download(item) {
+        const { url, filename, stem, settings } = await prepareFile(item)
+        const save = source => deliver(source, `${stem}.webp`, settings.spcificPathName)
+        if (item.kind === 'animated_gif' && settings.animationFormat === 'webp') return saveWebp(createVideo(url), save)
         if (item.kind === 'video' && settings.shortSilentVideosAsWebp) {
-            const video = createVideo(url.href)
+            const video = createVideo(url)
             if (await isShortSilentVideo(video, settings.shortWebpMaxSeconds)) return saveWebp(video, save)
             releaseVideo(video)
         }
-        return save(url.href, format)
+        return saveFile(url, filename, settings.spcificPathName)
+    }
+
+    async function deliver(source, filename, saveAs) {
+        const url = URL.createObjectURL(source)
+        try {
+            return await saveFile(url, filename, saveAs)
+        } finally {
+            URL.revokeObjectURL(url)
+        }
     }
 
     async function saveFile(url, filename, saveAs) {
@@ -704,13 +850,10 @@
     }
 
     async function saveWebp(video, save) {
-        let blobUrl
         try {
-            blobUrl = URL.createObjectURL(await encodeWebpAnimation(video))
-            return await save(blobUrl, 'webp')
+            return await save(await encodeWebpAnimation(video))
         } finally {
             releaseVideo(video)
-            if (blobUrl) URL.revokeObjectURL(blobUrl)
         }
     }
 })()

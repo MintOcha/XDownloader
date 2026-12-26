@@ -22,3 +22,7 @@ Firefox extension to download photos, videos, and GIFs from X (formerly Twitter)
 ## License
 
 [MIT](LICENSE)
+
+## Firefox for Android
+
+Requires Firefox for Android 142 or later. The page shows progress while it retrieves the original photo or selected MP4. Firefox handles the save prompt after the transfer. If no prompt appears, tap the save link within one minute. The extension cannot confirm whether Firefox finished saving on Android. WebP conversion and the Save As preference apply to desktop Firefox.

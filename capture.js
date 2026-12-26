@@ -58,7 +58,8 @@
                 }
                 continue
             }
-            for (const child of Object.values(node)) {
+            for (const key in node) {
+                const child = node[key]
                 if (child && typeof child === 'object') stack.push(child)
             }
         }
@@ -100,7 +101,8 @@
                 if (repost) stack.push(repost)
                 continue
             }
-            for (const child of Object.values(node)) {
+            for (const key in node) {
+                const child = node[key]
                 if (child && typeof child === 'object') stack.push(child)
             }
         }
